@@ -1,0 +1,566 @@
+/**
+ * 极简聊天室（私聊 + 群聊）—— 零依赖 Node.js 服务端
+ * 启动：node server.js           默认端口 3000
+ * 数据：data/db.json（自动创建）
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const net = require('net');
+const tls = require('tls');
+
+const PORT = process.env.PORT || 3000;
+const ROOT = __dirname;
+const DATA_DIR = path.join(ROOT, 'data');
+const DB_PATH = path.join(DATA_DIR, 'db.json');
+
+/* ---------------- 数据层 ---------------- */
+/* ---------------- 可选：Redis / Key Value 持久化 ---------------- */
+/* 只要环境变量里有 REDIS_URL（比如 Render 的 Key Value 内部地址），
+   数据就会同时写进 Redis：服务重启、重新部署都不会丢。没有就只写本地文件。 */
+const REDIS_URL = process.env.REDIS_URL || '';
+const REDIS_KEY = process.env.REDIS_KEY || 'chatdb';
+let redis = null;
+let redisReady = false;
+
+function parseReply(buf, start) {
+  if (start >= buf.length) return null;
+  const type = String.fromCharCode(buf[start]);
+  const nl = buf.indexOf('\r\n', start);
+  if (nl < 0) return null;
+  const line = buf.toString('utf8', start + 1, nl);
+
+  if (type === '+') return { value: line, next: nl + 2 };
+  if (type === '-') return { error: new Error(line), next: nl + 2 };
+  if (type === ':') return { value: Number(line), next: nl + 2 };
+  if (type === '$') {
+    const len = Number(line);
+    if (len < 0) return { value: null, next: nl + 2 };
+    if (buf.length < nl + 2 + len + 2) return null;
+    return { value: buf.toString('utf8', nl + 2, nl + 2 + len), next: nl + 2 + len + 2 };
+  }
+  if (type === '*') {
+    const count = Number(line);
+    if (count < 0) return { value: null, next: nl + 2 };
+    let pos = nl + 2;
+    const arr = [];
+    for (let i = 0; i < count; i++) {
+      const r = parseReply(buf, pos);
+      if (!r) return null;
+      if (r.error) return r;
+      arr.push(r.value);
+      pos = r.next;
+    }
+    return { value: arr, next: pos };
+  }
+  return { value: line, next: nl + 2 };
+}
+
+class RedisClient {
+  constructor(url) {
+    const u = new URL(url);
+    this.host = u.hostname;
+    this.port = Number(u.port || 6379);
+    this.password = u.password ? decodeURIComponent(u.password) : '';
+    if (!this.password && u.username && u.username !== 'default') {
+      this.password = decodeURIComponent(u.username);
+    }
+    this.useTLS = u.protocol === 'rediss:';
+    this.socket = null;
+    this.buf = Buffer.alloc(0);
+    this.pending = [];
+    this.closed = false;
+  }
+
+  connect() {
+    if (this.connecting) return this.connecting;
+    this.connecting = new Promise((resolve, reject) => {
+      const sock = this.useTLS
+        ? tls.connect({ host: this.host, port: this.port, servername: this.host })
+        : net.connect({ host: this.host, port: this.port });
+      this.socket = sock;
+
+      const fail = (e) => {
+        if (this.closed) return;
+        this.closed = true;
+        reject(e);
+        this.pending.splice(0).forEach((p) => p.reject(e));
+      };
+
+      sock.once(this.useTLS ? 'secureConnect' : 'connect', () => {
+        const after = this.password ? this.cmd(['AUTH', this.password]) : Promise.resolve();
+        after.then(() => resolve(true)).catch(fail);
+      });
+      sock.on('data', (chunk) => {
+        this.buf = Buffer.concat([this.buf, chunk]);
+        this.flush();
+      });
+      sock.on('error', fail);
+      sock.on('close', () => fail(new Error('连接已关闭')));
+    });
+    return this.connecting;
+  }
+
+  cmd(args) {
+    return new Promise((resolve, reject) => {
+      if (!this.socket || this.closed) return reject(new Error('Redis 未连接'));
+      this.pending.push({ resolve, reject });
+      this.send(args);
+    });
+  }
+
+  send(args) {
+    const parts = [Buffer.from('*' + args.length + '\r\n')];
+    for (const a of args) {
+      const b = Buffer.from(String(a));
+      parts.push(Buffer.from('$' + b.length + '\r\n'), b, Buffer.from('\r\n'));
+    }
+    this.socket.write(Buffer.concat(parts));
+  }
+
+  flush() {
+    while (this.pending.length) {
+      const res = parseReply(this.buf, 0);
+      if (!res) return;
+      this.buf = Buffer.from(this.buf.subarray(res.next));
+      const item = this.pending.shift();
+      if (res.error) item.reject(res.error);
+      else item.resolve(res.value);
+    }
+  }
+}
+
+async function initRedis() {
+  if (!REDIS_URL) {
+    console.log('[存储] 没配置 REDIS_URL，使用本地文件 data/db.json（服务重启会丢）');
+    return false;
+  }
+  try {
+    redis = new RedisClient(REDIS_URL);
+    await redis.connect();
+    const raw = await redis.cmd(['GET', REDIS_KEY]);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      db = Object.assign(db, parsed);
+      normalizeDB();
+      redisReady = true;
+      console.log('[存储] 已从 Redis 读取数据，现有用户 ' + Object.keys(db.users).length + ' 个');
+      return true;
+    }
+    redisReady = true;
+    if (Object.keys(db.users).length) {
+      await redis.cmd(['SET', REDIS_KEY, JSON.stringify(db)]);
+      console.log('[存储] Redis 是空的，已把本地数据传上去');
+    } else {
+      console.log('[存储] 已连上 Redis（空的，从头开始）');
+    }
+    return true;
+  } catch (e) {
+    console.error('[存储] Redis 连不上，退回本地文件：' + e.message);
+    redis = null;
+    redisReady = false;
+    return false;
+  }
+}
+
+/* ---------------- 数据层 ---------------- */
+let db = { users: {}, messages: [], groups: {}, sessions: {}, reads: {}, nextId: 1, nextGid: 1 };
+
+function normalizeDB() {
+  db.users = db.users || {};
+  db.messages = db.messages || [];
+  db.groups = db.groups || {};
+  db.sessions = db.sessions || {};
+  db.reads = db.reads || {};
+  db.nextId = db.nextId || 1;
+  db.nextGid = db.nextGid || 1;
+}
+
+function loadDB() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
+    db = Object.assign(db, parsed);
+  } catch (e) {
+    /* 首次运行 */
+  }
+  normalizeDB();
+}
+
+function saveDB() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = DB_PATH + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db));
+  fs.renameSync(tmp, DB_PATH);
+  if (redis && redisReady) {
+    redis.cmd(['SET', REDIS_KEY, JSON.stringify(db)]).catch((e) => {
+      console.error('[存储] 写入 Redis 失败：' + e.message);
+    });
+  }
+}
+
+/* ---------------- 工具 ---------------- */
+const ONLINE_WINDOW = 40 * 1000;
+
+function hashSecret(value, salt) {
+  return crypto.scryptSync(value, salt, 64).toString('hex');
+}
+function makeSalt() {
+  return crypto.randomBytes(16).toString('hex');
+}
+function safeEqual(a, b) {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach((part) => {
+    const i = part.indexOf('=');
+    if (i > -1) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+function currentUser(req) {
+  const token = parseCookies(req).sid;
+  if (!token) return null;
+  const s = db.sessions[token];
+  if (!s || !db.users[s.user]) return null;
+  db.users[s.user].lastSeen = Date.now();
+  return s.user;
+}
+function sendJSON(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 64 * 1024) {
+        reject(new Error('too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (e) {
+        reject(new Error('bad json'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+/* 账号：只允许英文和数字，3-16 位（判重时不区分大小写） */
+const NAME_RE = /^[A-Za-z0-9]{3,16}$/;
+
+function findUser(name) {
+  if (!name) return null;
+  if (db.users[name]) return name;
+  const lower = String(name).toLowerCase();
+  return Object.keys(db.users).find((n) => n.toLowerCase() === lower) || null;
+}
+
+function publicUser(name) {
+  const u = db.users[name];
+  if (!u) return null;
+  return { username: name, online: Date.now() - (u.lastSeen || 0) < ONLINE_WINDOW, createdAt: u.createdAt };
+}
+
+function privateChatKey(a, b) {
+  return 'p:' + [a.toLowerCase(), b.toLowerCase()].sort().join('|');
+}
+
+function isGroupChat(chat) {
+  return typeof chat === 'string' && chat.startsWith('g:');
+}
+
+function canAccess(user, chat) {
+  if (isGroupChat(chat)) {
+    const g = db.groups[chat.slice(2)];
+    return !!g && g.members.includes(user);
+  }
+  if (chat.startsWith('p:')) {
+    return chat.slice(2).split('|').includes(user.toLowerCase());
+  }
+  return false;
+}
+
+function lastMessageIn(chat) {
+  for (let i = db.messages.length - 1; i >= 0; i--) {
+    if (db.messages[i].chat === chat) return db.messages[i];
+  }
+  return null;
+}
+
+function unreadIn(user, chat) {
+  const cursor = (db.reads[user] || {})[chat] || 0;
+  let n = 0;
+  for (const m of db.messages) {
+    if (m.chat === chat && m.from !== user && m.id > cursor) n++;
+  }
+  return n;
+}
+
+function sortByLast(a, b) {
+  return (b.lastTs || 0) - (a.lastTs || 0);
+}
+
+/* ---------------- 接口 ---------------- */
+function handleApi(req, res, url) {
+  const route = url.pathname;
+
+  const withAuth = (fn) => {
+    const user = currentUser(req);
+    if (!user) return sendJSON(res, 401, { error: '请先登录' });
+    fn(user);
+  };
+
+  const loginSession = (res, username) => {
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = { user: username, createdAt: Date.now() };
+    db.users[username].lastSeen = Date.now();
+    saveDB();
+    res.setHeader('Set-Cookie', `sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+  };
+
+  // 注册
+  if (route === '/api/register' && req.method === 'POST') {
+    return readBody(req).then((body) => {
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      const code = String(body.code || '').trim();
+
+      if (!NAME_RE.test(username)) {
+        return sendJSON(res, 400, { error: '账号只能是 3-16 位英文字母或数字' });
+      }
+      if (findUser(username)) {
+        return sendJSON(res, 409, { error: '这个账号已经有人用了' });
+      }
+      if (password.length < 4 || password.length > 64) {
+        return sendJSON(res, 400, { error: '密码长度需为 4-64 位' });
+      }
+      if (code.length < 4 || code.length > 32) {
+        return sendJSON(res, 400, { error: '认证码长度需为 4-32 位' });
+      }
+
+      const salt = makeSalt();
+      const csalt = makeSalt();
+      db.users[username] = {
+        salt,
+        hash: hashSecret(password, salt),
+        csalt,
+        chash: hashSecret(code, csalt),
+        createdAt: Date.now(),
+        lastSeen: Date.now(),
+      };
+      loginSession(res, username);
+      return sendJSON(res, 200, { ok: true, user: publicUser(username) });
+    }).catch(() => sendJSON(res, 400, { error: '请求格式有误' }));
+  }
+
+  // 登录
+  if (route === '/api/login' && req.method === 'POST') {
+    return readBody(req).then((body) => {
+      const name = findUser(String(body.username || '').trim());
+      const password = String(body.password || '');
+      if (!name) return sendJSON(res, 401, { error: '账号或密码不正确' });
+      const u = db.users[name];
+      if (!safeEqual(hashSecret(password, u.salt), u.hash)) {
+        return sendJSON(res, 401, { error: '账号或密码不正确' });
+      }
+      loginSession(res, name);
+      return sendJSON(res, 200, { ok: true, user: publicUser(name) });
+    }).catch(() => sendJSON(res, 400, { error: '请求格式有误' }));
+  }
+
+  // 用认证码重置密码
+  if (route === '/api/reset' && req.method === 'POST') {
+    return readBody(req).then((body) => {
+      const name = findUser(String(body.username || '').trim());
+      const code = String(body.code || '').trim();
+      const newPassword = String(body.newPassword || '');
+      if (!name) return sendJSON(res, 404, { error: '没有这个账号' });
+      const u = db.users[name];
+      if (!safeEqual(hashSecret(code, u.csalt), u.chash)) {
+        return sendJSON(res, 403, { error: '认证码不正确' });
+      }
+      if (newPassword.length < 4 || newPassword.length > 64) {
+        return sendJSON(res, 400, { error: '新密码长度需为 4-64 位' });
+      }
+      const salt = makeSalt();
+      u.salt = salt;
+      u.hash = hashSecret(newPassword, salt);
+      // 重置后，原来登录着的设备都要重新登录
+      Object.keys(db.sessions).forEach((t) => {
+        if (db.sessions[t].user === name) delete db.sessions[t];
+      });
+      saveDB();
+      return sendJSON(res, 200, { ok: true, username: name });
+    }).catch(() => sendJSON(res, 400, { error: '请求格式有误' }));
+  }
+
+  // 退出
+  if (route === '/api/logout' && req.method === 'POST') {
+    const token = parseCookies(req).sid;
+    if (token) delete db.sessions[token];
+    saveDB();
+    res.setHeader('Set-Cookie', 'sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  // 当前用户
+  if (route === '/api/me' && req.method === 'GET') {
+    const user = currentUser(req);
+    return sendJSON(res, 200, { user: user ? publicUser(user) : null });
+  }
+
+  // 侧边栏：所有能私聊的人 + 我所在的群
+  if (route === '/api/chats' && req.method === 'GET') {
+    return withAuth((user) => {
+      const users = Object.keys(db.users)
+        .filter((n) => n !== user)
+        .map((n) => {
+          const chat = privateChatKey(user, n);
+          const last = lastMessageIn(chat);
+          return {
+            kind: 'user',
+            name: n,
+            chat,
+            online: Date.now() - (db.users[n].lastSeen || 0) < ONLINE_WINDOW,
+            unread: unreadIn(user, chat),
+            last: last ? { text: last.text, ts: last.ts, mine: last.from === user } : null,
+            lastTs: last ? last.ts : 0,
+          };
+        })
+        .sort(sortByLast);
+
+      const groups = Object.keys(db.groups)
+        .map((id) => ({ id, g: db.groups[id] }))
+        .filter((x) => x.g.members.includes(user))
+        .map(({ id, g }) => {
+          const chat = 'g:' + id;
+          const last = lastMessageIn(chat);
+          return {
+            kind: 'group',
+            id,
+            name: g.name,
+            chat,
+            members: g.members,
+            owner: g.owner,
+            unread: unreadIn(user, chat),
+            last: last ? { text: last.text, ts: last.ts, mine: last.from === user, from: last.from } : null,
+            lastTs: last ? last.ts : 0,
+          };
+        })
+        .sort(sortByLast);
+
+      sendJSON(res, 200, { me: publicUser(user), users, groups });
+    });
+  }
+
+  // 建群
+  if (route === '/api/groups' && req.method === 'POST') {
+    return withAuth((user) => {
+      readBody(req).then((body) => {
+        const name = String(body.name || '').trim();
+        const rawMembers = Array.isArray(body.members) ? body.members : [];
+        if (!name || name.length > 20) {
+          return sendJSON(res, 400, { error: '群名称需要 1-20 个字' });
+        }
+        const members = [];
+        [user, ...rawMembers].forEach((m) => {
+          const real = findUser(String(m || '').trim());
+          if (real && !members.includes(real)) members.push(real);
+        });
+        if (members.length < 2) {
+          return sendJSON(res, 400, { error: '至少再选 1 个人' });
+        }
+        const id = String(db.nextGid++);
+        db.groups[id] = { id, name, owner: user, members, createdAt: Date.now() };
+        saveDB();
+        sendJSON(res, 200, { group: { id, name, chat: 'g:' + id, members } });
+      }).catch(() => sendJSON(res, 400, { error: '请求格式有误' }));
+    });
+  }
+
+  // 拉消息
+  if (route === '/api/messages' && req.method === 'GET') {
+    return withAuth((user) => {
+      const chat = url.searchParams.get('chat') || '';
+      const after = Number(url.searchParams.get('after') || 0);
+      if (!canAccess(user, chat)) return sendJSON(res, 403, { error: '没有权限' });
+      const list = db.messages.filter((m) => m.chat === chat && m.id > after);
+      if (list.length) {
+        const lastId = Math.max(...list.map((m) => m.id));
+        db.reads[user] = db.reads[user] || {};
+        db.reads[user][chat] = Math.max(db.reads[user][chat] || 0, lastId);
+        saveDB();
+      }
+      sendJSON(res, 200, { messages: list });
+    });
+  }
+
+  // 发消息
+  if (route === '/api/messages' && req.method === 'POST') {
+    return withAuth((user) => {
+      readBody(req).then((body) => {
+        const chat = String(body.chat || '');
+        const text = String(body.text || '').trim();
+        if (!canAccess(user, chat)) return sendJSON(res, 403, { error: '没有权限' });
+        if (!text) return sendJSON(res, 400, { error: '消息不能为空' });
+        if (text.length > 1000) return sendJSON(res, 400, { error: '消息太长（最多 1000 字）' });
+        const msg = { id: db.nextId++, chat, from: user, text, ts: Date.now() };
+        db.messages.push(msg);
+        if (db.messages.length > 30000) db.messages = db.messages.slice(-30000);
+        saveDB();
+        sendJSON(res, 200, { message: msg });
+      }).catch(() => sendJSON(res, 400, { error: '请求格式有误' }));
+    });
+  }
+
+  return sendJSON(res, 404, { error: '接口不存在' });
+}
+
+/* ---------------- 静态文件 ---------------- */
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+};
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname.startsWith('/api/')) return handleApi(req, res, url);
+
+  let file = url.pathname === '/' ? '/index.html' : url.pathname;
+  file = path.join(ROOT, file);
+  if (!file.startsWith(ROOT)) {
+    res.writeHead(403);
+    return res.end('forbidden');
+  }
+  fs.readFile(file, (err, data) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('404 Not Found');
+    }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+});
+
+(async function start() {
+  loadDB();
+  await initRedis();
+  server.listen(PORT, () => {
+    console.log(`聊天室已启动：http://localhost:${PORT}`);
+  });
+})();
