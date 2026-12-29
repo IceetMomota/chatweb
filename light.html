@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- PULSE-BUILD v18 | 20261228 | 轻量版 light -->
+<!-- PULSE-BUILD v21 | 20261229 | 轻量版 light -->
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -1022,14 +1022,16 @@
       if (xhr.status >= 200 && xhr.status < 300) {
         finish(null, res);
       } else {
-        var err = new Error(res.error || ('网络错误 ' + xhr.status));
+        var err = new Error(res.error || (xhr.status === 0
+          ? '连不上服务器，检查网络后再试'
+          : '网络错误 ' + xhr.status));
         err.status = xhr.status;
         finish(err, res);
       }
     };
     // 老机型在弱网下 XHR 会一直挂着，等不到结果就一直「加载中」
     try {
-      xhr.timeout = path.indexOf('/api/messages') === 0 ? 25000 : 15000;
+      xhr.timeout = path.indexOf('/api/messages') === 0 ? 60000 : 15000;
       xhr.ontimeout = function () {
         var err = new Error('网络超时，点一下重试');
         err.status = 0;
@@ -1867,13 +1869,13 @@
     });
   }
 
-  function sendImage(data, name, size, type) {
+  function sendImage(data, name, size, type, retried) {
     if (!state.chat) return;
     if (data.length > 3400000) {
       toast('图片太大，换一张或重试');
       return;
     }
-    toast('正在发送图片…');
+    if (!retried) toast('正在发送图片…');
     api('POST', '/api/messages', {
       chat: state.chat,
       kind: 'image',
@@ -1886,6 +1888,14 @@
       cid: cid()
     }, function (err) {
       if (err) {
+        // 网络抖一下就整张图丢掉太亏，自动再试一次
+        if (err.status === 0 && !retried) {
+          toast('网络有点慢，正在重试…');
+          setTimeout(function () {
+            sendImage(data, name, size, type, true);
+          }, 1500);
+          return;
+        }
         toast(err.message || '图片发送失败');
         return;
       }
@@ -2283,11 +2293,9 @@
   // 「图片」是 label[for=imgInput]，由系统原生打开相册，不再用 JS 触发
   on($('imgInput'), 'change', function () {
     var f = this.files && this.files[0];
-    if (!f) {
-      // 老 iOS 取消选择后偶尔不派发事件，这里复位以便下次还能选
-      try { this.value = ''; } catch (e) {}
-      return;
-    }
+    // 立刻清空，否则再选同一张照片时不会触发 change（老 iOS 上就是「第二次点了没反应」）
+    try { this.value = ''; } catch (e) {}
+    if (!f) return;      // 老 iOS 取消选择后偶尔不派发事件，值已经清掉，下次还能选
     handleImageFile(f);
   });
 
